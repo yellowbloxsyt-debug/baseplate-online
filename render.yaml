@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: baseplate
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: node online-server.cjs
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: FIREBASE_WEB_CONFIG
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT
+        sync: false
