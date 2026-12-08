@@ -26,6 +26,11 @@ const WEAPONS = {
   sniper:  { name: 'Sniper Rifle',   dmg: 105,every: 1.40, mag: 4,  reload: 2.8, spread: .06,  aimSpread: 0,    range: 400, pellets: 1, rarity: 'legendary' },
 };
 const LOOT = [['pistol', 30], ['smg', 25], ['ar', 22], ['shotgun', 15], ['sniper', 8]];
+const ITEMS = { medkit: { name: 'Med Kit', use: 3.5, max: 3 }, potion: { name: 'Shield Potion', use: 2.2, max: 3 } };
+// hotbar: 0 fists · 1-3 weapons · 4 med kits · 5 shield potions
+const STORM = [ // wait (s) before shrinking, shrink time (s), radius after, damage per second outside
+  { wait: 45, shrink: 35, r: 115, dps: 1 }, { wait: 35, shrink: 30, r: 70, dps: 2 }, { wait: 30, shrink: 25, r: 38, dps: 4 },
+  { wait: 25, shrink: 20, r: 16, dps: 6 }, { wait: 20, shrink: 20, r: 0, dps: 10 }];
 const BOT_NAMES = ['Ace', 'Bolt', 'Cinder', 'Dash', 'Echo', 'Flint', 'Gale', 'Halo', 'Iris', 'Jinx', 'Kilo', 'Lark', 'Mako', 'Nova', 'Onyx', 'Pike', 'Quill', 'Rook', 'Sable', 'Tango', 'Umber', 'Vex', 'Wren', 'Zed'];
 const BOT_COLORS = ['#d9534f', '#e67e22', '#8e5bd6', '#2bb3a3', '#c2a83e', '#7d8a96', '#d65b9c', '#4e8f3a'];
 
@@ -105,7 +110,7 @@ function makeActor(m, opts) {
   return {
     id: nextId++, name: opts.name, color: opts.color, bot: !!opts.bot, conn: opts.conn || null,
     x: Math.cos(ang) * r, y: SKY_Y, z: Math.sin(ang) * r, yaw: rand(-Math.PI, Math.PI), pitch: 0, state: 'sky',
-    hp: 100, alive: true, slots: [null, null], sel: 0, nextFire: 0, reloadEnd: 0, kills: 0, place: 0,
+    hp: 100, shield: 0, items: { medkit: 0, potion: 0 }, useEnd: 0, useKind: '', alive: true, slots: [null, null, null], sel: 0, nextFire: 0, reloadEnd: 0, kills: 0, place: 0,
     lastMove: now(), firing: 0, ai: opts.bot ? { target: null, goal: null, strafe: 1, strafeAt: 0, seenAt: 0, landX: rand(-HALF + 10, HALF - 10), landZ: rand(-HALF + 10, HALF - 10), skill: rand(.75, 1.25) } : null,
   };
 }
@@ -159,7 +164,7 @@ function joinQueue(conn, name, color, ticket) {
   m.actors.set(a.id, a);
   conn.match = m; conn.actor = a;
   if (humans(m) >= MAX_PLAYERS && !m.fullTriggered) { m.fullTriggered = true; m.dropAt = Math.min(m.dropAt, now() + FULL_SECONDS * 1000); }
-  conn.send(JSON.stringify({ t: 'match', id: m.id, you: a.id, max: MAX_PLAYERS, half: HALF, skyY: SKY_Y, platformR: PLATFORM_R, glideY: GLIDE_Y, wait: WAIT_SECONDS, full: FULL_SECONDS, chests: m.chests.map(c => [c.id, c.x, c.z, c.open ? 1 : 0]), weapons: WEAPONS, x: a.x, y: a.y, z: a.z, botLobby: m.botLobby }));
+  conn.send(JSON.stringify({ t: 'match', id: m.id, you: a.id, max: MAX_PLAYERS, half: HALF, skyY: SKY_Y, platformR: PLATFORM_R, glideY: GLIDE_Y, wait: WAIT_SECONDS, full: FULL_SECONDS, chests: m.chests.map(c => [c.id, c.x, c.z, c.open ? 1 : 0]), weapons: WEAPONS, items: ITEMS, x: a.x, y: a.y, z: a.z, botLobby: m.botLobby }));
   broadcast(m, rosterMsg(m));
 }
 
@@ -182,6 +187,8 @@ function startDrop(m) {
     m.actors.set(b.id, b); i++;
   }
   for (const a of m.actors.values()) { a.state = 'dive'; a.lastMove = now(); }
+  const first = STORM[0], ang = rand(0, Math.PI * 2), off = rand(0, HALF * .45);
+  m.storm = { phase: 0, state: 'wait', until: now() + first.wait * 1000, cx: 0, cz: 0, r: HALF * 1.5, nx: Math.cos(ang) * off, nz: Math.sin(ang) * off, nr: first.r, tickAt: now() + 1000 };
   broadcast(m, rosterMsg(m));
   broadcast(m, { t: 'drop', bots: i });
 }
@@ -202,7 +209,50 @@ function eliminate(m, victim, killer, how) {
   }
 }
 
-function weaponOf(a) { const s = a.slots[a.sel]; return s ? s.type : 'fists'; }
+function curSlot(a) { return a.sel >= 1 && a.sel <= 3 ? a.slots[a.sel - 1] : null; }
+function weaponOf(a) { if (a.useEnd) return a.useKind; const s = curSlot(a); return s ? s.type : 'fists'; }
+function hurt(v, dmg, ignoreShield) { const absorbed = ignoreShield ? 0 : Math.min(v.shield, dmg); v.shield -= absorbed; v.hp -= dmg - absorbed; }
+function tryUse(a) {
+  const kind = a.sel === 4 ? 'medkit' : a.sel === 5 ? 'potion' : '';
+  if (!kind || a.useEnd || !a.items[kind] || a.state !== 'ground') return;
+  if (kind === 'medkit' && a.hp >= 100 || kind === 'potion' && a.shield >= 100) return;
+  a.useKind = kind; a.useStart = now(); a.useEnd = now() + ITEMS[kind].use * 1000; a.reloadEnd = 0;
+}
+function finishUse(a) {
+  const k = a.useKind; a.useEnd = 0; a.useKind = '';
+  if (!a.items[k]) return;
+  a.items[k]--;
+  if (k === 'medkit') a.hp = 100; else a.shield = Math.min(100, a.shield + 50);
+  if (!a.items[k] && (a.sel === 4 || a.sel === 5)) a.sel = a.slots.findIndex(Boolean) + 1;
+}
+function stormInfo(m, t) {
+  const s = m.storm; if (!s) return null;
+  return { cx: round(s.cx), cz: round(s.cz), r: round(s.r), nx: round(s.nx), nz: round(s.nz), nr: round(s.nr), st: s.state, t: Math.max(0, s.until - t), p: s.phase };
+}
+function stormTick(m, t, dt) {
+  const s = m.storm; if (!s || s.phase >= STORM.length) return;
+  const P = STORM[s.phase];
+  if (s.state === 'wait' && t >= s.until) { s.state = 'shrink'; s.from = { cx: s.cx, cz: s.cz, r: s.r }; s.start = t; s.until = t + P.shrink * 1000; }
+  if (s.state === 'shrink') {
+    const k = Math.min(1, (t - s.start) / (P.shrink * 1000));
+    s.cx = s.from.cx + (s.nx - s.from.cx) * k; s.cz = s.from.cz + (s.nz - s.from.cz) * k; s.r = s.from.r + (s.nr - s.from.r) * k;
+    if (k >= 1) {
+      s.phase++;
+      if (s.phase < STORM.length) { const N = STORM[s.phase], ang = rand(0, Math.PI * 2), off = rand(0, Math.max(0, s.r - N.r) * .8); s.nx = s.cx + Math.cos(ang) * off; s.nz = s.cz + Math.sin(ang) * off; s.nr = N.r; s.state = 'wait'; s.until = t + N.wait * 1000; }
+      else s.state = 'done';
+    }
+  }
+  if (t >= s.tickAt) {
+    s.tickAt = t + 1000;
+    const dps = STORM[Math.min(s.phase, STORM.length - 1)].dps;
+    for (const a of m.actors.values()) {
+      if (!a.alive || a.state === 'sky' || Math.hypot(a.x - s.cx, a.z - s.cz) <= s.r) continue;
+      hurt(a, dps, true);
+      a.conn?.send(JSON.stringify({ t: 'hurt', dmg: dps, storm: 1 }));
+      if (a.hp <= 0) eliminate(m, a, null, 'storm');
+    }
+  }
+}
 
 /* hitscan against upright capsules (radius .6, height 2) */
 function rayHit(m, shooter, ox, oy, oz, dx, dy, dz, range) {
@@ -226,7 +276,9 @@ function rayHit(m, shooter, ox, oy, oz, dx, dy, dz, range) {
 
 function tryFire(m, a, dir, aiming) {
   if (!a.alive || m.phase === 'waiting' || a.state !== 'ground') return;
-  const t = now(), type = weaponOf(a), w = WEAPONS[type], slot = a.slots[a.sel];
+  if (a.sel >= 4) return tryUse(a);
+  if (a.useEnd) return;
+  const t = now(), type = weaponOf(a), w = WEAPONS[type], slot = curSlot(a);
   if (t < a.nextFire - 20 || t < a.reloadEnd) return;
   if (slot && slot.mag <= 0) { startReload(a); return; }
   a.nextFire = t + w.every * 1000;
@@ -245,8 +297,9 @@ function tryFire(m, a, dir, aiming) {
       const v = r.hit.t;
       if (a.bot) dmg *= v.bot ? .8 : .6; // bots go easier on people
       dmg = Math.round(dmg);
-      v.hp -= dmg;
-      a.conn?.send(JSON.stringify({ t: 'hit', dmg, head: r.hit.head ? 1 : 0, kill: v.hp <= 0 ? 1 : 0, x: r.end[0], y: r.end[1], z: r.end[2] }));
+      const hadShield = v.shield > 0;
+      hurt(v, dmg);
+      a.conn?.send(JSON.stringify({ t: 'hit', dmg, shield: hadShield ? 1 : 0, head: r.hit.head ? 1 : 0, kill: v.hp <= 0 ? 1 : 0, x: r.end[0], y: r.end[1], z: r.end[2] }));
       v.conn?.send(JSON.stringify({ t: 'hurt', dmg, fx: round(a.x), fz: round(a.z) }));
       if (v.bot && v.ai) { v.ai.target = a.id; v.ai.seenAt = Math.min(v.ai.seenAt || t, t); }
       if (v.hp <= 0) eliminate(m, v, a);
@@ -257,7 +310,7 @@ function tryFire(m, a, dir, aiming) {
 }
 
 function startReload(a) {
-  const s = a.slots[a.sel]; if (!s) return;
+  const s = curSlot(a); if (!s || a.useEnd) return;
   const w = WEAPONS[s.type]; if (s.mag >= w.mag || now() < a.reloadEnd) return;
   a.reloadEnd = now() + w.reload * 1000; a.reloadSlot = a.sel;
 }
@@ -270,10 +323,11 @@ function tryOpen(m, a) {
   best.open = true;
   const type = roll(), item = { type, mag: WEAPONS[type].mag };
   let slot = a.slots.findIndex(s => !s);
-  if (slot < 0) slot = a.sel;
-  a.slots[slot] = item; a.sel = slot; a.reloadEnd = 0;
-  a.hp = Math.min(100, a.hp + 20);
-  broadcast(m, { t: 'chest', id: best.id, by: a.id, item: type });
+  if (slot < 0) slot = a.sel >= 1 && a.sel <= 3 ? a.sel - 1 : 0;
+  a.slots[slot] = item; a.sel = slot + 1; a.reloadEnd = 0; a.useEnd = 0;
+  let extra = '';
+  if (Math.random() < .6) { extra = Math.random() < .5 ? 'medkit' : 'potion'; a.items[extra] = Math.min(ITEMS[extra].max, a.items[extra] + 1); }
+  broadcast(m, { t: 'chest', id: best.id, by: a.id, item: type, extra });
 }
 
 /* ---------- bots ---------- */
@@ -289,8 +343,9 @@ function botThink(m, b, dt) {
     if (b.y <= 0) { b.y = 0; b.state = 'ground'; }
     return;
   }
+  if (b.useEnd) return; // busy healing
   const armed = b.slots.some(Boolean);
-  if (armed && !b.slots[b.sel]) b.sel = b.slots.findIndex(Boolean);
+  if (armed && !curSlot(b)) b.sel = b.slots.findIndex(Boolean) + 1;
   // pick target: current attacker or nearest alive enemy
   let target = ai.target ? m.actors.get(ai.target) : null;
   if (!target || !target.alive || target.state !== 'ground') {
@@ -299,9 +354,21 @@ function botThink(m, b, dt) {
     if (target && ai.target !== target.id) { ai.target = target.id; ai.seenAt = t; }
   }
   let mx = 0, mz = 0;
-  const w = WEAPONS[weaponOf(b)];
+  const w = WEAPONS[weaponOf(b)] || WEAPONS.fists;
+  const near = target ? Math.hypot(target.x - b.x, target.z - b.z) : Infinity;
+  // heal up when nobody is close
+  if (near > 35 && ((b.hp < 60 && b.items.medkit) || (b.shield < 50 && b.items.potion))) {
+    b.sel = b.hp < 60 && b.items.medkit ? 4 : 5; tryUse(b); if (b.useEnd) return;
+  }
+  // stay ahead of the storm
+  const s = m.storm;
+  if (s) {
+    const tx = s.state === 'shrink' || s.until - t < 15000 ? s.nx : s.cx, tz = s.state === 'shrink' || s.until - t < 15000 ? s.nz : s.cz, tr = s.state === 'shrink' || s.until - t < 15000 ? s.nr : s.r;
+    const d = Math.hypot(b.x - tx, b.z - tz);
+    if (d > tr * .85 && d > 3 && near > 25) { mx = (tx - b.x) / d; mz = (tz - b.z) / d; }
+  }
   const wantLoot = !armed || (b.slots.filter(Boolean).length < 2 && (!target || Math.hypot(target.x - b.x, target.z - b.z) > 70));
-  if (wantLoot) {
+  if (wantLoot && !(mx || mz)) {
     let c = null, bd = Infinity;
     for (const ch of m.chests) { if (ch.open) continue; const d = Math.hypot(ch.x - b.x, ch.z - b.z); if (d < bd) { bd = d; c = ch; } }
     if (c && (!armed || bd < 60)) {
@@ -316,7 +383,7 @@ function botThink(m, b, dt) {
     const ideal = Math.min(w.range * .6, 35);
     const fwd = d > ideal ? 1 : d < ideal * .4 ? -.6 : 0;
     mx = dx / d * fwd + (-dz / d) * ai.strafe * .7; mz = dz / d * fwd + (dx / d) * ai.strafe * .7;
-    const slot = b.slots[b.sel];
+    const slot = curSlot(b);
     if (slot && slot.mag <= 0) startReload(b);
     else if (d <= w.range && t - ai.seenAt > (target.bot ? 650 : 1000) / ai.skill && t >= b.nextFire) {
       const err = (.03 + d * .0012) / ai.skill * (target.bot ? 1 : 1.35);
@@ -376,7 +443,7 @@ function onMessage(conn, raw) {
   if (msg.t === 'fire' && Array.isArray(msg.d) && msg.d.length === 3) return tryFire(m, a, msg.d.map(v => num(v, 0)), !!msg.aim);
   if (msg.t === 'open') return tryOpen(m, a);
   if (msg.t === 'reload') return startReload(a);
-  if (msg.t === 'sel' && (msg.i === 0 || msg.i === 1)) { if (a.sel !== msg.i) { a.sel = msg.i; a.reloadEnd = 0; } return; }
+  if (msg.t === 'sel' && Number.isInteger(msg.i) && msg.i >= 0 && msg.i <= 5) { if (a.sel !== msg.i) { a.sel = msg.i; a.reloadEnd = 0; a.useEnd = 0; a.useKind = ''; } return; }
 }
 
 /* ---------- simulation loop ---------- */
@@ -384,10 +451,12 @@ setInterval(() => {
   const t = now(), dt = TICK / 1000;
   for (const m of matches) {
     if (m.phase === 'waiting' && t >= m.dropAt) startDrop(m);
+    if (m.phase === 'live') stormTick(m, t, dt);
     if (m.phase === 'ended' && t >= m.endAt) { broadcast(m, { t: 'closed' }); for (const a of m.actors.values()) if (a.conn) { a.conn.match = null; a.conn.actor = null; } matches.delete(m); continue; }
     for (const a of m.actors.values()) {
       if (!a.alive) continue;
-      if (a.reloadEnd && t >= a.reloadEnd) { const s = a.slots[a.reloadSlot ?? a.sel]; if (s) s.mag = WEAPONS[s.type].mag; a.reloadEnd = 0; }
+      if (a.reloadEnd && t >= a.reloadEnd) { const s = a.slots[(a.reloadSlot ?? a.sel) - 1]; if (s) s.mag = WEAPONS[s.type].mag; a.reloadEnd = 0; }
+      if (a.useEnd && t >= a.useEnd) finishUse(a);
       if (a.bot) botThink(m, a, dt);
       else if ((a.state === 'dive' || a.state === 'glide') && t - a.lastMove > 1000) {
         // keep falling if a device stops sending (tab hidden, lost focus)
@@ -399,10 +468,10 @@ setInterval(() => {
     if (!(m.phase === 'waiting' && reserved(m) > 0) && (!m.actors.size || ![...m.actors.values()].some(a => a.conn))) { matches.delete(m); continue; }
     const actors = [], alive = aliveCount(m);
     for (const a of m.actors.values()) actors.push([a.id, round(a.x), round(a.y), round(a.z), round(a.yaw), a.state, a.alive ? 1 : 0, weaponOf(a), t - a.firing < 200 ? 1 : 0]);
-    const base = { t: 's', ph: m.phase, bl: m.botLobby ? 1 : 0, cd: Math.max(0, m.dropAt - t), al: alive, hn: humans(m), n: m.actors.size, a: actors };
+    const base = { t: 's', storm: stormInfo(m, t), ph: m.phase, bl: m.botLobby ? 1 : 0, cd: Math.max(0, m.dropAt - t), al: alive, hn: humans(m), n: m.actors.size, a: actors };
     for (const a of m.actors.values()) {
       if (!a.conn) continue;
-      base.me = { hp: Math.max(0, Math.round(a.hp)), sl: a.slots.map(s => s && [s.type, s.mag]), sel: a.sel, rl: a.reloadEnd ? Math.max(0, a.reloadEnd - t) : 0, k: a.kills, st: a.state };
+      base.me = { hp: Math.max(0, Math.round(a.hp)), sh: Math.round(a.shield), sl: a.slots.map(s => s && [s.type, s.mag]), it: [a.items.medkit, a.items.potion], sel: a.sel, rl: a.reloadEnd ? Math.max(0, a.reloadEnd - t) : 0, use: a.useEnd ? [a.useEnd - t, ITEMS[a.useKind].use * 1000] : 0, k: a.kills, st: a.state };
       a.conn.send(JSON.stringify(base));
     }
   }
